@@ -1,6 +1,8 @@
 import { lib, game, get } from "../../noname.js";
 
 const giteaRepositoryApi = "https://gitea.diuse.work/api/v1/repos/Diuse/noname-shuying";
+const giteaOrigin = new URL(giteaRepositoryApi).origin;
+const giteaToken = "5344a34cf78c2cf73339308f4f5f45aa6e480431";
 const githubRepositoryApi = "https://api.github.com/repos/Shu-Ying/noname-shuying";
 const githubRawBase = "https://raw.githubusercontent.com/Shu-Ying/noname-shuying";
 const coreTempDir = "extension/术樱包/.update_tmp";
@@ -193,6 +195,12 @@ function getUpdateSource() {
     return lib.config.shuYing_update_source == "github" ? "github" : "gitea";
 }
 
+function getGiteaAuthHeaders(url) {
+    return giteaToken && new URL(url).origin === giteaOrigin
+        ? { Authorization: `token ${giteaToken}` }
+        : {};
+}
+
 function getRemoteUrl(tag, path, source = getUpdateSource()) {
     const filePath = path.split("/").map(encodeURIComponent).join("/");
     if (source == "github") {
@@ -207,7 +215,7 @@ async function getLatestTag(channel = getUpdateChannel(), source = getUpdateSour
         const tagsUrl = source == "github"
             ? `${githubRepositoryApi}/tags?page=${page}&per_page=50`
             : `${giteaRepositoryApi}/tags?page=${page}&limit=50`;
-        const response = await fetch(tagsUrl);
+        const response = await fetch(tagsUrl, { headers: getGiteaAuthHeaders(tagsUrl) });
         if (!response.ok) throw new Error(`标签请求失败：${response.status}`);
         const tags = await response.json();
         if (!Array.isArray(tags)) throw new Error("标签列表格式错误");
@@ -491,7 +499,9 @@ async function fetchDownload(url, label, options = {}) {
         options.onProgress?.(0, 0);
         try {
             resetTimeout();
-            const response = await (options.request || fetch)(url, { signal: controller.signal });
+            const response = await (options.request || fetch)(url, {
+                signal: controller.signal, headers: getGiteaAuthHeaders(url),
+            });
             reader = response.body?.getReader?.();
             if (!response.ok) {
                 const error = new Error(`${label} 下载失败：${response.status}`);
@@ -543,7 +553,7 @@ async function fetchDownload(url, label, options = {}) {
 async function getMengsanReleaseParts(manifest, shuYing) {
     const github = manifest.source == "github";
     const api = github ? githubRepositoryApi : giteaRepositoryApi;
-    const downloadOrigin = github ? "https://github.com" : new URL(giteaRepositoryApi).origin;
+    const downloadOrigin = github ? "https://github.com" : giteaOrigin;
     const tag = manifest.tag_name;
     const data = await fetchDownload(`${api}/releases/tags/${encodeURIComponent(tag)}`, "梦三发布附件列表",
         { size: 1024 * 1024, requireStream: true, shuYing });
@@ -569,9 +579,9 @@ async function getMengsanReleaseParts(manifest, shuYing) {
     return parts.sort((left, right) => left.name.localeCompare(right.name, "en", { numeric: true }));
 }
 
-function requestNodeArchive(url, { signal }, redirects = 5) {
+function requestNodeArchive(url, { signal, headers }, redirects = 5) {
     return new Promise((resolve, reject) => {
-        const request = window.require("https").get(url, response => {
+        const request = window.require("https").get(url, { headers }, response => {
             const status = response.statusCode;
             if (status >= 300 && status < 400 && response.headers.location) {
                 response.destroy();
@@ -580,7 +590,9 @@ function requestNodeArchive(url, { signal }, redirects = 5) {
                     if (!redirects || next.protocol != "https:" || next.username || next.password) {
                         throw new Error("梦三分包重定向无效");
                     }
-                    resolve(requestNodeArchive(next.href, { signal }, redirects - 1));
+                    resolve(requestNodeArchive(next.href, {
+                        signal, headers: getGiteaAuthHeaders(next.href),
+                    }, redirects - 1));
                 }
                 catch (error) { reject(error); }
                 return;
@@ -636,7 +648,10 @@ async function downloadCordovaArchive(part, target, onProgress, shuYing) {
                 resetTimeout();
             };
             resetTimeout();
-            try { transfer.download(part.url, entry.toURL(), () => finish(), error => finish(error)); }
+            try {
+                transfer.download(part.url, entry.toURL(), () => finish(), error => finish(error), false,
+                    { headers: getGiteaAuthHeaders(part.url) });
+            }
             catch (error) { finish(error); }
         });
         if ((await fileMetadata(target))?.size !== part.size) throw new Error("下载大小与发布附件不符");
@@ -796,7 +811,8 @@ async function downloadFile(path, target, manifest, options = {}) {
 
 async function getManifestFromTag(tag, requireChannels = true,
     source = getUpdateSource()) {
-    const response = await fetch(getRemoteUrl(tag.name, "dist/manifest.json", source));
+    const url = getRemoteUrl(tag.name, "dist/manifest.json", source);
+    const response = await fetch(url, { headers: getGiteaAuthHeaders(url) });
     if (!response.ok) throw new Error(`校验清单请求失败：${response.status}`);
     const manifest = await response.json();
 
@@ -852,7 +868,8 @@ async function getModuleManifest(tag, rootManifest, moduleId,
         || !descriptor.entry.startsWith(`${moduleId}/`)) {
         throw new Error(`${moduleId} 模块入口配置无效`);
     }
-    const response = await fetch(getRemoteUrl(tag.name, descriptor.manifest, source));
+    const url = getRemoteUrl(tag.name, descriptor.manifest, source);
+    const response = await fetch(url, { headers: getGiteaAuthHeaders(url) });
     if (!response.ok) throw new Error(`${moduleId} 模块清单请求失败：${response.status}`);
     const manifest = await response.json();
     validateManifest(manifest, tag.version, moduleId);
@@ -1386,9 +1403,8 @@ async function getLegacyModuleManifest(moduleId, rootManifest) {
     if (!isSafeManifestPath(path)) {
         throw new Error(`${moduleId} 迁移清单路径无效`);
     }
-    const response = await fetch(getRemoteUrl(
-        rootManifest.tag_name, path, rootManifest.source
-    ));
+    const url = getRemoteUrl(rootManifest.tag_name, path, rootManifest.source);
+    const response = await fetch(url, { headers: getGiteaAuthHeaders(url) });
     if (!response.ok) throw new Error(`${moduleId} 迁移清单请求失败：${response.status}`);
     const snapshot = await response.json();
     if (snapshot.version != rootManifest.version

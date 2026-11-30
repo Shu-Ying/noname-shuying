@@ -13,6 +13,7 @@ import {
   createBattleFlow, quiesceEngine,
 } from "../mengsan/battle/battle-flow.js";
 import { createDiagnostics } from "../diagnostics/index.js";
+import tianshuConfig from "../tianshu/config.js";
 
 const engineRoot = process.env.NONAME_ROOT;
 assert.ok(engineRoot, "Set NONAME_ROOT to the noname application directory");
@@ -29,6 +30,9 @@ for (const [name, value] of Object.entries({
     const index = this.indexOf(value);
     if (index >= 0) this.splice(index, 1);
     return this;
+  },
+  randomRemove() {
+    return this.pop();
   },
 })) Object.defineProperty(Array.prototype, name, { value, configurable: true });
 
@@ -69,9 +73,9 @@ function engine(ignore_error = true) {
     classBody(readEngine("noname/library/element/gameEvent.js")) +
     ";return GameEvent;")(compiler, _status, game, lib, get, {});
   lib.element.GameEvent = GameEvent;
-  game.createEvent = name => {
+  game.createEvent = (name, trigger, parent = _status.event) => {
     const event = new GameEvent(name, false, manager);
-    _status.event.next.push(event);
+    parent.next.push(event);
     return event;
   };
   const source = readEngine("noname/library/element/player.js");
@@ -104,6 +108,265 @@ function engine(ignore_error = true) {
   }
   return { lib, game, get, _status, player, history };
 }
+
+function loadTianshu(lib, game, ui, get, _status) {
+  const initSource = readFileSync(new URL("../tianshu/extension.js", import.meta.url), "utf8");
+  const initTianshu = new Function("tianshuConfig", "bondSkillPack", "return " +
+    initSource.slice(initSource.indexOf("export default function") + "export default ".length)
+      .replace("return tianshu;", "return { ...tianshu, state, spawnVirtualIdol };"))(tianshuConfig, { skill: {}, translate: {} });
+  return initTianshu(lib, game, ui, get, {}, _status, {});
+}
+
+async function runTianshuClear({ extraTurn = false, killAtPhaseUseBegin = false, initialStage = 0 } = {}) {
+  const { lib, game, get, _status, player } = engine(false);
+  const ui = {};
+  const trace = [];
+  const bossSource = readEngine("mode/boss.js");
+  const contentSource = readEngine("noname/library/element/content.js");
+  const nativeSection = (source, from, to) => new Function("lib", "game", "ui", "get", "_status",
+    "return ({" + source.slice(source.indexOf(from), source.indexOf(to)) + "});")(lib, game, ui, get, _status);
+  const { bossPhaseLoop } = nativeSection(bossSource, "\t\t\tbossPhaseLoop() {", "\t\t\tonSwapControl() {");
+  const { phase } = nativeSection(contentSource, "  phase: [", "  async phaseZhunbei(");
+  const { phaseUse } = nativeSection(contentSource, "  phaseUse: [", "  phaseDiscard: [");
+  lib.config.extension_术樱包_tianShu_Off = true;
+  lib.character = {};
+  lib.onround = [];
+  const { state, skill } = loadTianshu(lib, game, ui, get, _status);
+  const bossDie = skill.shuYing_Tianshu_NewBossDie;
+  const nextStage = skill.shuYing_Tianshu_NewStageClear;
+  const actor = player("actor");
+  const ally = player("ally");
+  const boss = player("boss");
+  for (const [index, current] of [actor, ally, boss].entries()) {
+    Object.assign(current, {
+      hp: 4, maxHp: 4, dataset: { position: index + 1 },
+      isIn: () => game.players.includes(current),
+      isDead: () => game.dead.includes(current),
+      countCards: () => 20, setIdentity() {},
+      hide() { trace.push("hide boss"); },
+      async recover() { trace.push(`recover ${current.playerid}`); },
+      async draw() { trace.push(`draw ${current.playerid}`); },
+      classList: { remove() {} },
+    });
+  }
+  boss.storage.shuYing_tianshu_stageBoss = true;
+  boss.storage.shuYing_tianshu_stageIndex = initialStage;
+  state.stageIndex = initialStage;
+  state.playerSideIds = { actor: true, ally: true };
+  state.running = true;
+  Object.assign(game, {
+    players: [actor, ally, boss], dead: [], me: actor, boss,
+    bossinfo: { loopType: 1, loopFirst: () => actor },
+    globalHistory: [],
+    arrangePlayers() {
+      const seats = [...this.players, ...this.dead].sort((a, b) => a.dataset.position - b.dataset.position);
+      seats.forEach((current, index) => {
+        current.nextSeat = seats[(index + 1) % seats.length];
+        current.previousSeat = seats[(index + seats.length - 1) % seats.length];
+      });
+      this.players.forEach((current, index, players) => {
+        current.next = players[(index + 1) % players.length];
+        current.previous = players[(index + players.length - 1) % players.length];
+      });
+    },
+    addFellow(position, name) {
+      trace.push("spawn boss");
+      const fellow = Object.assign(player(name), { dataset: { position }, countCards: () => 20, setIdentity() {} });
+      this.players.push(fellow);
+      return fellow;
+    },
+    addVideo() {}, log() {}, resetSkills() { trace.push("reset turn skills"); },
+    async washCard() { trace.push("wash"); },
+    over(won) {
+      trace.push(won ? "victory" : "defeat");
+      loop.finish();
+    },
+  });
+  game.arrangePlayers();
+  _status.currentPhase = actor;
+
+  let turn;
+  let prompts = 0;
+  const playCard = async () => {
+    const use = game.createEvent("useCard");
+    use.setContent([
+      async () => {
+        const die = game.createEvent("die");
+        die.player = boss;
+        die.forceDie = true;
+        die.source = actor;
+        die.setContent(async () => {
+          game.players.remove(boss);
+          game.dead.push(boss);
+          game.arrangePlayers();
+          await game.createEvent("dieAfter").setContent(async () => {
+            await bossDie.content(null, die);
+            await bossDie.content(null, die);
+            trace.push("remaining death trigger");
+          });
+        });
+        await die;
+      },
+      async () => { trace.push("remaining card target"); },
+    ]);
+    use.insertAfter(async () => { trace.push("card after queue"); }, {});
+    await use;
+  };
+  actor.chooseToUse = () => game.createEvent("chooseToUse").setContent(async event => {
+    prompts++;
+    if (killAtPhaseUseBegin || prompts > 1) return;
+    event.result = { bool: true };
+    await playCard();
+  });
+  actor.phaseUse = () => {
+    const action = game.createEvent("phaseUse").set("player", actor).setContent(phaseUse);
+    game.createEvent("qingjiao_discard", false, turn.parent).setContent(async () => { trace.push("qingjiao discard"); });
+    action.goto(killAtPhaseUseBegin ? 2 : 3);
+    action.trigger = async name => {
+      trace.push(name);
+      if (name === "phaseUseBegin") await playCard();
+    };
+    return action;
+  };
+  actor.phaseDiscard = () => game.createEvent("phaseDiscard").setContent(async () => { trace.push("normal discard phase"); });
+  actor.phase = () => {
+    turn = game.createEvent("phase").set("player", actor).setContent(phase);
+    turn.goto(8);
+    turn.phaseList = ["phaseUse", "phaseDiscard"];
+    turn.num = 0;
+    turn.trigger = async name => {
+      if (name !== "phaseChange") trace.push(name);
+      if (name === "phaseEnd" && extraTurn) {
+        game.createEvent("phase", false, turn.parent).set("player", ally).setContent(async event => {
+          await game.createEvent("phaseBefore").setContent(async trigger => {
+            if (nextStage?.filter(event, ally, "phaseBefore")) await nextStage.content(trigger, event);
+          });
+          trace.push("extra turn");
+        });
+      }
+    };
+    turn.insertAfter(async () => { trace.push("turn after queue"); }, {});
+    return turn;
+  };
+  actor.noPhaseDelay = true;
+  ally.phase = () => {
+    trace.push("ally turn");
+    loop.finish();
+    return game.createEvent("phase").setContent(async () => {});
+  };
+  bossPhaseLoop();
+  const loop = _status.event.next[0];
+  loop.trigger = name => {
+    if (name !== "phaseOver" || loop.finished) return;
+    return game.createEvent("phaseOver", false, loop).setContent([
+      async event => {
+        if (nextStage?.filter(loop, loop.player, name)) await nextStage.content(event, loop);
+      },
+      async () => { trace.push("phaseOver"); },
+    ]);
+  };
+  await loop.start();
+
+  return { prompts, stageIndex: state.stageIndex, trace };
+}
+
+test("Tianshu completes card, discard and turn-end effects before stage rewards and the next turn", async () => {
+  const { prompts, stageIndex, trace } = await runTianshuClear();
+  assert.equal(prompts, 1);
+  assert.equal(stageIndex, 1);
+  assert.deepEqual(trace, [
+    "remaining death trigger", "remaining card target", "card after queue",
+    "phaseUseEnd", "phaseUseAfter", "phaseEnd", "phaseAfter", "turn after queue", "qingjiao discard", "phaseOver",
+    "reset turn skills", "draw actor", "recover actor", "draw actor", "recover ally", "draw ally", "wash",
+    "hide boss", "spawn boss", "spawn boss", "ally turn",
+  ]);
+});
+
+test("Tianshu settles the old turn before an inserted extra turn without opening a new card prompt", async () => {
+  const { prompts, stageIndex, trace } = await runTianshuClear({
+    extraTurn: true, killAtPhaseUseBegin: true,
+  });
+  assert.equal(prompts, 0);
+  assert.equal(stageIndex, 1);
+  assert.deepEqual(trace, [
+    "phaseUseBegin", "remaining death trigger", "remaining card target", "card after queue",
+    "phaseUseEnd", "phaseUseAfter", "phaseEnd", "phaseAfter", "turn after queue", "qingjiao discard",
+    "reset turn skills", "draw actor", "recover actor", "draw actor", "recover ally", "draw ally", "wash",
+    "hide boss", "spawn boss", "spawn boss", "extra turn", "phaseOver", "ally turn",
+  ]);
+});
+
+test("Tianshu settles the final turn before declaring victory", async () => {
+  const finalStage = tianshuConfig.stages.length - 1;
+  const { prompts, stageIndex, trace } = await runTianshuClear({ initialStage: finalStage });
+  assert.equal(prompts, 1);
+  assert.equal(stageIndex, finalStage);
+  assert.deepEqual(trace, [
+    "remaining death trigger", "remaining card target", "card after queue",
+    "phaseUseEnd", "phaseUseAfter", "phaseEnd", "phaseAfter", "turn after queue", "qingjiao discard", "phaseOver",
+    "victory",
+  ]);
+});
+
+function startTianshuWithLineup(names) {
+  const makePlayer = (name, position, side = false) => ({ name, side, dataset: { position } });
+  const lib = { config: {
+    mode: "boss", extension_术樱包_tianShu_Off: true,
+    [tianshuConfig.settings.virtualIdolConfigKey]: "Xiaotao",
+  }, configprefix: "test_" };
+  const boss = makePlayer("tianshu_boss_shuYing", 7, true);
+  const challengers = names.map((name, index) => makePlayer(name, index + 1));
+  const game = {
+    boss, me: challengers[0], players: [...challengers, boss], dead: [],
+    arrangePlayers() {
+      const seats = [...this.players, ...this.dead].sort((a, b) => a.dataset.position - b.dataset.position);
+      seats.forEach((player, index) => { player.nextSeat = seats[(index + 1) % seats.length]; });
+    },
+    addFellow(position, name) {
+      const idol = makePlayer(name, position);
+      this.players.push(idol);
+      return idol;
+    },
+    saveConfig(key, value) { lib.config[key] = value; },
+    reload() {},
+  };
+  game.arrangePlayers();
+  const idol = loadTianshu(lib, game, {}, {}, {}).spawnVirtualIdol();
+  return { lib, game, idol };
+}
+
+function clickNativeBossRetry(game, lib) {
+  const gameSource = readEngine("noname/game/index.js");
+  const start = gameSource.indexOf('ui.create.control("再战", function() {');
+  const end = gameSource.indexOf("\n        });", start);
+  assert.ok(start >= 0 && end > start);
+  const ui = { create: { control(label, click) { click(); } } };
+  new Function("game", "lib", "ui", "localStorage", gameSource.slice(start, end) + "\n});")(
+    game, lib, ui, { setItem() {} });
+  return lib.config.continue_name_boss;
+}
+
+test("Tianshu native retry respawns exactly one virtual idol", () => {
+  const selected = ["liubei", "caocao", "sunquan"];
+  const previous = startTianshuWithLineup(selected);
+  previous.game.dead.push(...previous.game.players.splice(0, selected.length));
+  previous.game.arrangePlayers();
+  const retry = clickNativeBossRetry(previous.game, previous.lib);
+  const reopened = startTianshuWithLineup(retry.links);
+
+  assert.equal(reopened.game.players.filter(player => player.name === "vtb_xiaotao").length, 1);
+  assert.deepEqual(retry, { boss: false, links: selected });
+});
+
+test("Tianshu retry omits a dead summoned idol and keeps a manually selected hero with the same name", () => {
+  const selected = ["vtb_xiaotao", "caocao", "sunquan"];
+  const { game, lib, idol } = startTianshuWithLineup(selected);
+  game.players.remove(idol);
+  game.dead.push(idol);
+  game.arrangePlayers();
+
+  assert.deepEqual(clickNativeBossRetry(game, lib), { boss: false, links: selected });
+});
 
 test("native equipment hooks do not accumulate", async () => {
   const env = engine();

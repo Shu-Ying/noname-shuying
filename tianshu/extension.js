@@ -36,7 +36,7 @@ export default function initTianshu(lib, game, ui, get, ai, _status, shuYing) {
         virtualIdol: null,
         running: false,
         pendingSpawn: false,
-        clearingStage: false,
+        clearingStage: null,
         bondOverviewButton: null,
         bondOverviewDialog: null,
     };
@@ -109,6 +109,7 @@ export default function initTianshu(lib, game, ui, get, ai, _status, shuYing) {
     const isVirtualIdol = player => Boolean(player && (getVirtualIdolIds().includes(player.name1) || getVirtualIdolIds().includes(player.name)));
     // 判断指定角色是否为当前关卡实际召唤的 Boss；玩家变身为同名动态武将时不会被误判。
     const isCurrentStageBoss = player => Boolean(player?.storage?.shuYing_tianshu_stageBoss && player.storage.shuYing_tianshu_stageIndex == state.stageIndex);
+    const hasCurrentStageBoss = () => game.players.some(isCurrentStageBoss);
     // 应战身份独立于 game.me/game.boss，避免动态换控后误判阵营和胜负。
     const swapDefendingBoss = target => {
         if (!state.defending || !target || !game.players.includes(target) || !isCurrentStageBoss(target)) return;
@@ -229,43 +230,9 @@ export default function initTianshu(lib, game, ui, get, ai, _status, shuYing) {
             }
         }
     };
-    // 结束当前 phase 事件，把后续行动权交给指定角色；保留旧版重置轮数与阶段的做法。
-    const finishCurrentPhaseTo = target => {
-        if (!target) return;
-        // 清剿把弃牌事件挂在上层队列；finish 不会清空队列，不能让旧关结算弃掉新关奖励。
-        let pendingParent = _status.event;
-        const pendingVisited = new Set();
-        while (pendingParent && !pendingVisited.has(pendingParent)) {
-            pendingVisited.add(pendingParent);
-            for (const queue of [pendingParent.next, pendingParent.after]) {
-                if (!Array.isArray(queue)) continue;
-                for (let i = queue.length - 1; i >= 0; i--) {
-                    if (queue[i]?.name == "qingjiao_discard") queue.splice(i, 1);
-                }
-            }
-            if (pendingParent.name == "phaseLoop") break;
-            pendingParent = pendingParent.getParent ? pendingParent.getParent() : pendingParent.parent;
-        }
-        const phase = _status.event?.getParent ? _status.event.getParent("phase") : getParentEvent("phase");
-        if (phase) {
-            if (typeof game.resetSkills == "function") game.resetSkills();
-            let current = _status.event;
-            const visited = new Set();
-            while (current && current != phase && !visited.has(current)) {
-                visited.add(current);
-                current.finish();
-                current.untrigger(true);
-                current = current.getParent ? current.getParent() : current.parent;
-            }
-            phase.finish();
-            phase.untrigger(true);
-        }
-        const phaseLoop = _status.event?.getParent ? _status.event.getParent("phaseLoop") : getParentEvent("phaseLoop");
-        if (phaseLoop) phaseLoop.player = target.previous || target.previousSeat || target;
-        if (_status.event) {
-            _status.event.player = target;
-            _status.event.step = 0;
-        }
+    const resetStageRound = (target, phaseLoop, advanceSeat) => {
+        // Boss 循环用 nextSeat 前进，其座位链也包含阵亡角色。
+        if (phaseLoop && advanceSeat) phaseLoop.player = target.previousSeat || target.previous || target;
         const roundStart = getTianshuRoundStartPlayer() || target;
         _status.roundStart = roundStart;
         installTianshuRoundFilter();
@@ -273,11 +240,23 @@ export default function initTianshu(lib, game, ui, get, ai, _status, shuYing) {
         game.roundNumber = isTianshuRoundStartTrigger(target) ? 0 : 1;
         resetStageRoundSkills();
         state.pendingStageRoundHistory = true;
-        _status.paused = false;
-        if (phase) {
-            game.broadcastAll?.(() => {
-                _status.paused = false;
-            });
+    };
+    const queueEndOfTurn = phase => {
+        const phaseUse = getParentEvent("phaseUse");
+        if (phaseUse && !phaseUse.finished) {
+            phaseUse.insert(async () => {
+                if (_status.over || hasCurrentStageBoss()) return;
+                phaseUse.skipped = true;
+                // 若出牌阶段开始时已经清关，直接进入 phaseUseEnd，避免弹出新的出牌询问。
+                if (phaseUse.step < 3) phaseUse.goto(5);
+            }, {});
+        }
+        if (!phase.finished) {
+            phase.insert(async () => {
+                if (_status.over || hasCurrentStageBoss()) return;
+                phase.phaseList ??= [];
+                phase.num = phase.phaseList.length;
+            }, {});
         }
     };
     // 新 Boss 入场并重排座位后，若当前行动者属于玩家方（含虚拟偶像）且实际下家为 Boss 或虚拟偶像，则启用旧轮次。
@@ -306,7 +285,7 @@ export default function initTianshu(lib, game, ui, get, ai, _status, shuYing) {
         return null;
     };
     const getNextStageTurnPlayer = (current, stageDeadPlayers) => {
-        const next = current?.next || null;
+        const next = game.players.includes(current) ? current.next : game.findNext(current);
         if (!shouldUseLegacyBossTurn(current, stageDeadPlayers)) return next;
         return getLegacyBossTurnPlayer() || next;
     };
@@ -328,6 +307,30 @@ export default function initTianshu(lib, game, ui, get, ai, _status, shuYing) {
         if (state.roundStartPlayer) _status.roundStart = state.roundStartPlayer;
         installTianshuRoundFilter();
     };
+    const excludeIdolFromBossRetry = idol => {
+        const saveConfig = game.saveConfig;
+        game.saveConfig = function (key, value, ...args) {
+            if (key === "continue_name_boss" && Array.isArray(value?.links)) {
+                // 原生「再战」按座位链收集玩家方名单，也会经过阵亡角色。
+                let index = 0;
+                for (let current = game.boss?.nextSeat;
+                    current && current !== game.boss && index < value.links.length;
+                    current = current.nextSeat) {
+                    if (current.side) continue;
+                    if (current === idol) {
+                        if (value.links[index] === idol.name) {
+                            const links = value.links.slice();
+                            links.splice(index, 1);
+                            value = { ...value, links };
+                        }
+                        break;
+                    }
+                    index++;
+                }
+            }
+            return saveConfig.call(this, key, value, ...args);
+        };
+    };
     // 开局按配置召唤虚拟偶像，并固定到预留座位。
     const spawnVirtualIdol = () => {
         if (!isVirtualIdolEnabled() || state.virtualIdol) return null;
@@ -339,6 +342,7 @@ export default function initTianshu(lib, game, ui, get, ai, _status, shuYing) {
         state.virtualIdol = idol;
         markVirtualIdolAsPlayerSide(idol);
         game.arrangePlayers();
+        excludeIdolFromBossRetry(idol);
         return idol;
     };
     // 按设置在过关时复活虚拟偶像；虚拟偶像不参与玩家复活配置。
@@ -640,7 +644,6 @@ export default function initTianshu(lib, game, ui, get, ai, _status, shuYing) {
     // 召唤指定关卡的动态 Boss，并按配置补足仅属于登场流程的初始手牌。
     const spawnStage = async (stageIndex = state.stageIndex) => {
         state.stageIndex = stageIndex;
-        state.clearingStage = false;
         const pool = tianshuConfig.stages[stageIndex]?.bosses?.slice() || [];
         const bosses = [];
         const bossCount = Math.min(shouldAddExtraBoss() ? 3 : 2, pool.length);
@@ -1113,14 +1116,25 @@ export default function initTianshu(lib, game, ui, get, ai, _status, shuYing) {
             refreshTianshuBonds(player);
         }
     };
-    // 完成关卡清算：发奖励、选技能、进入下一关或结束游戏。
-    const clearStage = async () => {
-        if (state.clearingStage) return;
-        state.clearingStage = true;
-        if (state.stageIndex >= tianshuConfig.stages.length - 1) {
+    const rewardBossKill = async source => {
+        if (!source?.isIn()) return;
+        if (source.hp < source.maxHp) await source.recover(tianshuConfig.reward.killRecover);
+        else await source.draw(tianshuConfig.reward.killDrawIfFullHp);
+    };
+    // 旧回合结算完成后，发奖励、选技能并召唤新关 Boss。
+    const clearStage = async ({ currentTurnPlayer, phaseLoop, killSources }) => {
+        if (_status.over) return;
+        const stageCleared = !hasCurrentStageBoss();
+        if (stageCleared && state.stageIndex >= tianshuConfig.stages.length - 1) {
             game.over(!state.defending);
             return;
         }
+        if (stageCleared && currentTurnPlayer) game.resetSkills?.();
+        for (const source of killSources) {
+            if (_status.over) return;
+            await rewardBossKill(source);
+        }
+        if (_status.over || hasCurrentStageBoss()) return;
         const stageDeadPlayers = new Set(getPlayerSidePlayers({
             aliveOnly: false, includeVirtual: true,
         }).filter(player => player.isDead()));
@@ -1146,31 +1160,67 @@ export default function initTianshu(lib, game, ui, get, ai, _status, shuYing) {
             if (tianshuConfig.reward.stageDraw) await player.draw(tianshuConfig.reward.stageDraw);
         }
         await chooseSkillsForStageClear();
-        const currentTurnPlayer = getParentEvent("phase")?.player || _status.currentPhase;
         await game.washCard();
         hideCurrentStageBossCorpses();
         state.stageIndex++;
         await spawnStage(state.stageIndex);
         // 必须在新 Boss 召唤并完成座位重排后，再按新座位链决定控制权归属。
-        const nextTurnPlayer = getNextStageTurnPlayer(
-            currentTurnPlayer, stageDeadPlayers);
-        if (nextTurnPlayer) finishCurrentPhaseTo(nextTurnPlayer);
+        const nextTurnPlayer = currentTurnPlayer
+            ? getNextStageTurnPlayer(currentTurnPlayer, stageDeadPlayers)
+            : phaseLoop?.player || getPlayerSeatOne();
+        if (nextTurnPlayer) resetStageRound(nextTurnPlayer, phaseLoop, Boolean(currentTurnPlayer));
     };
-    // 处理 Boss 死亡事件：击杀奖励、隐藏尸体、判断是否清关。
+    const settleStageClear = async pending => {
+        if (!pending || state.clearingStage !== pending) return;
+        try {
+            await clearStage(pending);
+        } finally {
+            state.clearingStage = null;
+        }
+    };
+    const queueStageClear = (parent, after = false) => {
+        const pending = state.clearingStage;
+        if (!pending || pending.queued) return;
+        pending.queued = true;
+        const settle = async () => settleStageClear(pending);
+        if (after) parent.insertAfter(settle, {});
+        else game.createEvent("tianshuStageClear", false, parent).setContent(settle);
+    };
+    // 死亡触发只登记过关，当前动作及其外层队列继续结算。
     const handleBossDie = async event => {
         const deadBoss = event.player;
         if (!isCurrentStageBoss(deadBoss)) return;
-        if (deadBoss.storage.shuYing_tianshu_bossDieHandled) return;
-        deadBoss.storage.shuYing_tianshu_bossDieHandled = true;
+        if (event.shuYing_tianshu_bossDieHandled) return;
+        event.shuYing_tianshu_bossDieHandled = true;
         if (state.defending && game.me == deadBoss) swapDefendingBoss(getNextDefendingBoss(deadBoss));
-        const stageCleared = !game.players.some(current => isCurrentStageBoss(current));
-        const finalCleared = stageCleared && state.stageIndex >= tianshuConfig.stages.length - 1;
-        if (!finalCleared && event.source && event.source.isIn()) {
-            if (event.source.hp < event.source.maxHp) await event.source.recover(tianshuConfig.reward.killRecover);
-            else await event.source.draw(tianshuConfig.reward.killDrawIfFullHp);
+        if (hasCurrentStageBoss()) {
+            await rewardBossKill(event.source);
+            return;
         }
-        if (!stageCleared) return;
-        await clearStage();
+        const phase = getParentEvent("phase");
+        if (state.clearingStage) {
+            if (event.source?.isIn()) state.clearingStage.killSources.push(event.source);
+            if (phase) queueEndOfTurn(phase);
+            return;
+        }
+        const phaseLoop = getParentEvent("phaseLoop");
+        const phaseOver = phaseLoop && event.getParent(parent => parent._trigger === phaseLoop
+            && parent.triggername === "phaseOver", true);
+        state.clearingStage = {
+            phase,
+            phaseLoop,
+            currentTurnPlayer: phase?.player || (phaseOver ? phaseLoop.player : null),
+            killSources: event.source?.isIn() ? [event.source] : [],
+            queued: false,
+        };
+        if (phase) queueEndOfTurn(phase);
+        if (!phaseLoop) {
+            // 开局摸牌后也可能清关，此时等待开局事件完成。
+            queueStageClear(phase || getParentEvent("gameDraw") || event, true);
+        } else if (!phase) {
+            // roundEnd / phaseOver 已在回合外，等待其触发队列完成。
+            queueStageClear(phaseLoop);
+        }
     };
     const settleSkillRecover = async (event, record, overflow) => {
         const { player, skill, level } = record;
@@ -1366,6 +1416,7 @@ export default function initTianshu(lib, game, ui, get, ai, _status, shuYing) {
 
                 game.addGlobalSkill("shuYing_Tianshu_NewSpawnStage");
                 game.addGlobalSkill("shuYing_Tianshu_NewBossDie");
+                game.addGlobalSkill("shuYing_Tianshu_NewStageClear");
                 game.addGlobalSkill("shuYing_Tianshu_NewPlayerDie");
                 game.addGlobalSkill("shuYing_Tianshu_DefendingControl");
                 game.addGlobalSkill("shuYing_Tianshu_StageRoundHistory");
@@ -1682,6 +1733,33 @@ export default function initTianshu(lib, game, ui, get, ai, _status, shuYing) {
             },
             async content(event, trigger) {
                 await handleBossDie(trigger);
+            },
+        },
+        shuYing_Tianshu_NewStageClear: {
+            mode: ["boss"],
+            trigger: { global: ["phaseOver", "phaseBefore"] },
+            forced: true,
+            silent: true,
+            charlotte: true,
+            forceDie: true,
+            firstDo: true,
+            priority: 1000,
+            filter(event, player, name) {
+                const pending = state.clearingStage;
+                if (!pending?.phaseLoop) return false;
+                if (name === "phaseOver") return event === pending.phaseLoop && !pending.queued;
+                // 放权等技能可能把额外回合插到 phaseOver 之前。
+                return pending.phase?.finished && event !== pending.phase
+                    && event.getParent("phaseLoop", true) === pending.phaseLoop
+                    && !event.getParent(parent => parent === pending.phase, true);
+            },
+            async content(event, trigger) {
+                if (trigger.name === "phase") {
+                    await settleStageClear(state.clearingStage);
+                    return;
+                }
+                // 挂在 phaseLoop 队尾，等同一 phaseOver 的其他触发结束后再发奖励。
+                queueStageClear(trigger);
             },
         },
         shuYing_Tianshu_NewPlayerDie: {

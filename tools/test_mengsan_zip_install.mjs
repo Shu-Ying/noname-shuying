@@ -44,6 +44,7 @@ async function setup({ source = "github", contents = assets, parts = [zip(conten
         : `${api}/raw/${path}?ref=${tag}`;
     const releaseUrl = `${api}/releases/tags/${tag}`;
     const requests = [];
+    const requestHeaders = [];
     const writes = [];
     const alerts = [];
     const errors = [];
@@ -89,17 +90,25 @@ async function setup({ source = "github", contents = assets, parts = [zip(conten
     const nativeRequests = [];
     if (transport == "node") {
         const redirect = "https://release-assets.githubusercontent.com/part.zip";
+        const sameOriginRedirect = "/redirected-part.zip";
         window.require = name => {
             assert.equal(name, "https");
-            return { get(url, callback) {
+            return { get(url, options, callback) {
+                if (typeof options == "function") {
+                    callback = options;
+                    options = {};
+                }
                 const request = new EventEmitter();
                 request.destroy = error => { if (error) request.emit("error", error); };
                 queueMicrotask(() => {
-                    nativeRequests.push(String(url));
-                    const redirected = String(url) == redirect;
+                    nativeRequests.push(url);
+                    requestHeaders.push({ url, headers: options.headers });
+                    const redirected = url == redirect;
                     const stream = Readable.from(redirected ? [archiveAt(attachments[0].browser_download_url)] : []);
                     stream.statusCode = redirected ? 200 : 302;
-                    stream.headers = redirected ? {} : { location: redirect };
+                    stream.headers = redirected ? {} : {
+                        location: !github && url == attachments[0].browser_download_url ? sameOriginRedirect : redirect,
+                    };
                     callback(stream);
                     stream.on("close", () => request.emit("close"));
                 });
@@ -133,8 +142,9 @@ async function setup({ source = "github", contents = assets, parts = [zip(conten
             },
         });
         window.FileTransfer = class {
-            download(url, target, done) {
+            download(url, target, done, fail, trustAllHosts, options) {
                 nativeRequests.push(url);
+                requestHeaders.push({ url, headers: options?.headers });
                 const bytes = archiveAt(url);
                 files.set(decodeURI(target).slice("file:///sandbox/".length), bytes);
                 this.onprogress({ loaded: bytes.length });
@@ -143,8 +153,9 @@ async function setup({ source = "github", contents = assets, parts = [zip(conten
             abort() { throw new Error("Unexpected abort"); }
         };
     }
-    const fetch = async url => {
+    const fetch = async (url, options) => {
         requests.push(url);
+        requestHeaders.push({ url, headers: options?.headers });
         if (url.startsWith(`${api}/tags?`)) return Response.json([{ name: tag }]);
         if (url == raw("dist/manifest.json")) return Response.json(rootManifest);
         if (url == raw(modulePath)) return Response.json(moduleManifest);
@@ -187,7 +198,7 @@ async function setup({ source = "github", contents = assets, parts = [zip(conten
     await module.evaluate();
     const shuYing = { text: { style: {}, showPopover() {}, setAttribute() {}, matches: () => false } };
     return { updater: module.namespace.default, shuYing, requests, releaseUrl, raw, attachments, nativeRequests, contents,
-        writes, config, files, alerts, errors };
+        requestHeaders, writes, config, files, alerts, errors };
 }
 
 async function install(options) {
@@ -204,10 +215,23 @@ function assertInstalled(result) {
     }
 }
 
+function assertSourceHeaders(result) {
+    for (const { url, headers } of result.requestHeaders) {
+        const authorization = new Headers(headers).get("Authorization");
+        if (new URL(url).origin == "https://gitea.diuse.work") {
+            assert.ok(/^token [a-f0-9]{40}$/.test(authorization), `Missing or invalid Gitea authorization for ${url}`);
+        }
+        else {
+            assert.ok(authorization === null, `Unexpected authorization for ${url}`);
+        }
+    }
+}
+
 for (const source of ["github", "gitea"]) {
     test(`fresh install stages both parts from the selected ${source} release`, async () => {
         const result = await install({ source, parts: [zip({ [moduleEntry]: assets[moduleEntry] }), zip({ [asset]: assets[asset] })] });
         assertInstalled(result);
+        assertSourceHeaders(result);
         const first = result.requests.indexOf(result.attachments[0].browser_download_url);
         const second = result.requests.indexOf(result.attachments[1].browser_download_url);
         assert.ok(first > result.requests.indexOf(result.releaseUrl));
@@ -291,8 +315,9 @@ test("restarts a known first installation using a fresh ZIP download", async () 
 });
 
 test("fresh install uses raw with the trial disabled", async () => {
-    const result = await install({ trial: false });
+    const result = await install({ source: "gitea", trial: false });
     assertInstalled(result);
+    assertSourceHeaders(result);
     assert.ok(!result.requests.includes(result.releaseUrl));
     assert.ok(result.requests.includes(result.raw(asset)));
 });
@@ -301,10 +326,23 @@ for (const transport of ["node", "cordova"]) {
     test(`uses ${transport} transfer for GitHub assets when browser Fetch cannot read them`, async () => {
         const result = await install({ transport, blocksBrowserAssets: true });
         assertInstalled(result);
+        assertSourceHeaders(result);
         assert.equal(result.nativeRequests[0], result.attachments[0].browser_download_url);
         if (transport == "node") assert.equal(result.nativeRequests[1], "https://release-assets.githubusercontent.com/part.zip");
         assert.ok(!result.requests.includes(result.raw(asset)));
         assert.ok(!Array.from(result.files.keys()).some(path => path.endsWith(".zip")));
+    });
+
+    test(`uses same-origin Gitea authorization for ${transport} archive requests`, async () => {
+        const result = await install({ source: "gitea", transport, blocksBrowserAssets: true });
+        assertInstalled(result);
+        assertSourceHeaders(result);
+        assert.deepEqual(result.nativeRequests, transport == "node" ? [
+            result.attachments[0].browser_download_url,
+            "https://gitea.diuse.work/redirected-part.zip",
+            "https://release-assets.githubusercontent.com/part.zip",
+        ] : [result.attachments[0].browser_download_url]);
+        assert.ok(!result.requests.includes(result.raw(asset)));
     });
 }
 
